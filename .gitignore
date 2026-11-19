@@ -1,0 +1,18 @@
+# 环境变量与敏感凭据 (严禁提交)
+*.env
+.env*
+!.env.example
+src/.env*
+
+# 本地 SQLite 数据库
+*.db
+*.sqlite
+*.sqlite3
+
+# Python 运行缓存与测试
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+**/.pytest_cache/

@@ -1,0 +1,36 @@
+HTTP 接口
+GET
+POST
+PUT
+DELETE
+请求地址：https://www.pushplus.plus/send，参数通过 JSON body 传递，Content-Type: application/json
+
+curl -X POST "https://www.pushplus.plus/send" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "token": "your_pushplus_token_here",
+    "title": "XXX",
+    "content": "XXX",
+    "template": "html",
+    "topic": "XXX"
+  }'
+请求参数
+参数名称
+
+是否必须
+
+默认值
+
+描述
+
+token	是	无	用户令牌或消息令牌。GET/DELETE 请求也可直接加到请求地址后，如：https://www.pushplus.plus/send/{token}?content=XXX
+title	否	无	消息标题
+content	是	无	具体消息内容，根据不同template支持不同格式。消息内容较长时请使用 POST/PUT 请求
+template	否	html	发送消息模板
+topic	否	无	群组编码
+channel	否	wechat	发送渠道
+option	否	无	渠道配置参数(原webhook参数)
+callbackUrl	否	无	回调地址，异步回调发送结果
+timestamp	否	无	时间戳，毫秒。如小于当前时间，消息将无法发送
+pre	否	无	预处理信息编码。仅供会员使用。需要先在个人中心中添加预处理代码。
+pushId	否	无	推送表单/文档/表格。template=form 时必填，传表单编码（formCode）；template=doc 时必填，传文档编码（docCode）；template=excel 时必填，传表格编码（docCode）
