@@ -6,7 +6,7 @@
 
 [![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: 17 Passed](https://img.shields.io/badge/tests-17%2F17%20passed-brightgreen.svg)](docx/测试报告.md)
+[![Tests: 22 Passed](https://img.shields.io/badge/tests-22%2F22%20passed-brightgreen.svg)](docx/测试报告.md)
 [![Push Service: PushPlus](https://img.shields.io/badge/push-PushPlus-orange.svg)](https://www.pushplus.plus/)
 [![Platform: YiCampus](https://img.shields.io/badge/platform-%E6%98%93%E6%A0%A1%E5%9B%AD%20%2F%20%E6%A0%A1%E6%9C%8D%E5%AE%9D-red.svg)](https://application.xiaofubao.com)
 
@@ -58,6 +58,9 @@
   - 每月 1 号月累计自动归零，并按月内有效天数精确计算日均用电与总均用电。
 - 📢 **PushPlus 响应式账单 & 室友共享预警**：
   - **常规账单**：每日早晨推送精致清爽的 HTML 移动端用电卡片；
+  - **📈 最近 30 天余额趋势矢量图**：原生纯 SVG 曲线图嵌入，清晰展示余额走势、0 度欠费红线与充值跳跃点；
+  - **📋 最近 10 天每日电费明细表**：明确标注各日数据属性为「正确值」(官方归档实际耗电) 或「推测值」(前后余额差)；
+  - **💳 充值增加精准核算**：电费增加时清晰显示具体增加度数（如「充值增加 +269.87 度」），彻底取代单一模糊的「充值中」；
   - **紧急低电告警**：低于阈值（如 20 度）自动触发醒目警报卡片，并可定向推送到专属 **群组编码（如 2291）**，提醒全寝室友及时缴费；
   - **接入官方提醒**：自动提取易校园接口返回的官方人工结算咨询电话与地点。
 - ⚡ **短平快执行（秒级退出，非后台死循环常驻）**：

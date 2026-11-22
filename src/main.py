@@ -33,6 +33,7 @@ from Model import (
     SessionLocal,
     ElecRecord,
     ElecLast,
+    ElecRawUsage,
     init_db,
     get_current_timestamp,
 )
@@ -157,34 +158,107 @@ def get_prev_record_by_date(session: Session, cur_date: date) -> Optional[ElecRe
     return session.execute(stmt).scalar_one_or_none()
 
 
+def get_next_record_by_date(session: Session, cur_date: date) -> Optional[ElecRecord]:
+    """
+    根据给定的具体日期，获取时间序列上最临近的后一条记录（用于冷启动回填历史时的逆向余额推导）
+    """
+    is_later = or_(
+        ElecRecord.year > cur_date.year,
+        and_(ElecRecord.year == cur_date.year, ElecRecord.month > cur_date.month),
+        and_(ElecRecord.year == cur_date.year, ElecRecord.month == cur_date.month, ElecRecord.day > cur_date.day)
+    )
+    stmt = (
+        select(ElecRecord)
+        .where(is_later)
+        .order_by(ElecRecord.year.asc(), ElecRecord.month.asc(), ElecRecord.day.asc(), ElecRecord.id.asc())
+        .limit(1)
+    )
+    return session.execute(stmt).scalar_one_or_none()
+
+
 # ============================================================
 # 核心流水线阶段
 # ============================================================
+
+def sync_and_get_all_raw_usage(session: Session, new_rows: List[dict]) -> List[dict]:
+    """
+    持久化并合并校服宝历史原始日用量数据 (双层防护之第一层：解决视窗滚动遗忘早期累计基准问题)：
+    1. 将本次 API 返回的 new_rows 增量 upsert 到 ELEC_RAW_USAGE 表中，永久保存所有历史原始记录。
+    2. 查询本地数据库中自系统追踪以来的全部原始记录，按日期升序返回。
+    这样即使更早的累计基准点超出了校服宝接口返回的 20 天视窗，本地依然具备全时间线的原始基准，
+    彻底避免因时间滑动导致更早的累计基准脱离视窗而使后续本可解算的 Bug 点退化为 None。
+    """
+    for r in new_rows:
+        d_str = r.get("dateTime", "").strip()
+        val_str = r.get("dayUsage", "0").strip()
+        if not d_str:
+            continue
+        try:
+            val = round(float(val_str), 2)
+        except ValueError:
+            continue
+
+        stmt = select(ElecRawUsage).where(ElecRawUsage.date_str == d_str)
+        existing = session.execute(stmt).scalar_one_or_none()
+        if existing is None:
+            raw_entry = ElecRawUsage(date_str=d_str, raw_value=val)
+            session.add(raw_entry)
+        else:
+            if existing.raw_value != val:
+                existing.raw_value = val
+                existing.record_timestamp = get_current_timestamp()
+
+    session.flush()
+
+    # 查询本地存储的所有历史原始数据 (按日期升序)
+    all_raws = session.execute(
+        select(ElecRawUsage).order_by(ElecRawUsage.date_str.asc())
+    ).scalars().all()
+
+    return [{"dateTime": row.date_str, "dayUsage": str(row.raw_value)} for row in all_raws]
+
 
 def backfill_and_fix_history(session: Session, client: ApiClient, today_dt: datetime) -> Tuple[int, int]:
     """
     全自动历史数据同步、自愈补齐与待确认修复 (彻底解决因停机或几天没运行导致前几天数据没有记录的问题):
     1. 一次性批量拉取前 N 天的历史日消费 (覆盖近期 30~50 天)
-    2. 运用核心算法 fix_raw_usage_rows 解算服务器累计 Bug 与重置判定
-    3. 找出所有早于今天的历史日期 (包括接口已下发的所有历史日，以及距离上次运行期间漏跑的所有日期):
+    2. 增量持久化历史原始记录至 ELEC_RAW_USAGE 表，合并获取自建表以来的全历史时间线
+    3. 提取本地已确认 real_day 建立防降级保护 & 继承累计基准
+    4. 运用核心算法 fix_raw_usage_rows 解算服务器累计 Bug 与重置判定
+    5. 找出所有早于今天的历史日期 (包括接口已下发的所有历史日，以及距离上次运行期间漏跑的所有日期):
        - 若数据库中完全没有记录，自动创建并插入 ElecRecord (补齐漏跑断档)
        - 若数据库中已有记录但 real_day 为空，自动更新并修正为真实日耗电
-    4. 按日期升序严谨核算 real_month_total、real_total、月均日耗与估算余额
-    5. 将基准 ElecLast 自动推进至昨天 (或最近确认的历史日)，确保今日推算平滑无突增
+    6. 按日期升序严谨核算 real_month_total、real_total、月均日耗与估算余额
+    7. 将基准 ElecLast 自动推进至昨天 (或最近确认的历史日)，确保今日推算平滑无突增
     返回 (新增补齐天数, 修复更新天数)
     """
     today_date = date(today_dt.year, today_dt.month, today_dt.day)
 
-    # 1. 一次性批量拉取前 50 天的历史记录
+    # 1. 一次性批量拉取历史记录
     try:
         raw_rows = client.fetch_usage_history(page_size=50)
     except Exception as e:
         logger.warning(f"拉取历史日消费接口失败，跳过本次历史补齐与修正: {e}")
         return 0, 0
 
-    resolved_map = fix_raw_usage_rows(raw_rows)
+    # 1.1 同步并合并全量原始日用量记录 (双层防护之第一层：解决视窗滚动遗忘基准问题)
+    merged_raw_rows = sync_and_get_all_raw_usage(session, raw_rows)
+    if not merged_raw_rows:
+        logger.info("历史日消费接口与本地原始库未返回有效数据")
+        return 0, 0
+
+    # 1.2 获取数据库中已确定的 real_day (双层防护之第二层：防降级保护 & 继承累计基准)
+    known_db_records = session.execute(
+        select(ElecRecord).where(ElecRecord.real_day.is_not(None))
+    ).scalars().all()
+    known_resolved = {
+        f"{r.year:04d}-{r.month:02d}-{r.day:02d}": r.real_day
+        for r in known_db_records
+    }
+
+    resolved_map = fix_raw_usage_rows(merged_raw_rows, known_resolved=known_resolved)
     if not resolved_map:
-        logger.info("历史日消费接口未返回有效数据")
+        logger.info("历史日消费数据解析后无有效结果")
         return 0, 0
 
     # 2. 收集所有需要处理的候选日期 (必须严格早于今天)
@@ -254,7 +328,14 @@ def backfill_and_fix_history(session: Session, client: ApiClient, today_dt: date
         else:
             prev_total = 0.0
             prev_month = 0.0
-            prev_balance = 0.0
+            # 序列处于已知基准更早的时间：从后序最近记录逆向推断，避免盲目设为 0.00 导致负几百度的虚假余额
+            next_rec = get_next_record_by_date(session, cur_date)
+            if next_rec is not None:
+                next_usage = next_rec.real_day if next_rec.real_day is not None else (next_rec.infer_day or 0.0)
+                # 逆推估算：当日初余额 ≈ 次日初余额 + 当日耗电
+                prev_balance = round(next_rec.balance + (real_kwh or next_usage), 2)
+            else:
+                prev_balance = 0.0
 
         if existing_rec is None:
             # === 分支 A: 数据库中彻底缺失 (漏跑/停机断档)，新建记录 ===
@@ -567,9 +648,235 @@ def record_today(session: Session, client: ApiClient, today_dt: datetime) -> Ele
     return target_rec
 
 
-def generate_bill_html(rec: ElecRecord, remind: Optional[str] = None) -> Tuple[str, str]:
+def generate_balance_svg_chart(records: List[ElecRecord], width: int = 500, height: int = 180) -> str:
     """
-    阶段 3: 生成响应式 HTML 账单与标题 (包含校服宝官方服务提醒 remind)
+    生成最近 30 天余额走势的纯矢量响应式 SVG 曲线图
+    内置负余额欠费警戒红线、充值跳变绿点标注与最新余额突出显示
+    """
+    if not records:
+        return ""
+
+    # 保证按日期升序排列，取最近最多 30 天
+    sorted_recs = sorted(records, key=lambda r: (r.year, r.month, r.day))
+    if len(sorted_recs) > 30:
+        sorted_recs = sorted_recs[-30:]
+
+    n = len(sorted_recs)
+    balances = [r.balance for r in sorted_recs]
+    min_bal = min(balances)
+    max_bal = max(balances)
+
+    # 增加纵向安全内边距缓冲
+    range_bal = max_bal - min_bal
+    if range_bal <= 0:
+        min_bal -= 5.0
+        max_bal += 5.0
+        range_bal = 10.0
+    else:
+        min_bal -= range_bal * 0.08
+        max_bal += range_bal * 0.08
+        range_bal = max_bal - min_bal
+
+    pad_left = 46
+    pad_right = 26
+    pad_top = 28
+    pad_bottom = 30
+    plot_w = width - pad_left - pad_right
+    plot_h = height - pad_top - pad_bottom
+
+    def get_x(i: int) -> float:
+        if n == 1:
+            return pad_left + plot_w / 2.0
+        return pad_left + i * (plot_w / (n - 1))
+
+    def get_y(val: float) -> float:
+        ratio = (val - min_bal) / range_bal
+        return pad_top + (1.0 - ratio) * plot_h
+
+    # 1. 坐标计算
+    points = [(get_x(i), get_y(r.balance), r) for i, r in enumerate(sorted_recs)]
+
+    # 2. 折线与渐变面积
+    pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in points)
+    area_pts_str = f"{points[0][0]:.1f},{height - pad_bottom} " + pts_str + f" {points[-1][0]:.1f},{height - pad_bottom}"
+
+    # 3. 参考刻度线 (顶、中、底)
+    mid_bal = (max_bal + min_bal) / 2.0
+    y_top = get_y(max_bal)
+    y_mid = get_y(mid_bal)
+    y_bot = get_y(min_bal)
+
+    # 零刻度欠费红线 (若跨越正负余额)
+    zero_line_svg = ""
+    if min_bal < 0 < max_bal:
+        y_zero = get_y(0.0)
+        zero_line_svg = f"""
+        <line x1="{pad_left}" y1="{y_zero:.1f}" x2="{width - pad_right}" y2="{y_zero:.1f}" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="4,3" />
+        <text x="{width - pad_right}" y="{y_zero - 4:.1f}" text-anchor="end" font-size="9" fill="#ef4444" font-weight="600">0度 (欠费红线)</text>
+        """
+
+    # 4. 数据圆点与标注
+    dots_svg = []
+    for i, (x, y, r) in enumerate(points):
+        if r.paid:
+            added = -r.change if r.change < 0 else 0.0
+            tag_text = f"+{added:.0f}充值" if added > 0 else "充值"
+            dots_svg.append(
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#10b981" stroke="#ffffff" stroke-width="1.5"/>'
+                f'<text x="{x:.1f}" y="{max(12.0, y - 6):.1f}" text-anchor="middle" font-size="9" fill="#059669" font-weight="bold">{tag_text}</text>'
+            )
+        elif i == n - 1:
+            # 最新点高亮
+            dots_svg.append(
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.8"/>'
+                f'<text x="{x:.1f}" y="{max(12.0, y - 7):.1f}" text-anchor="middle" font-size="10" fill="#1d4ed8" font-weight="bold">{r.balance:.1f}度</text>'
+            )
+        else:
+            dots_svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" fill="#3b82f6"/>')
+
+    # 5. X 轴日期刻度 (均匀取 4~5 个点)
+    x_labels_svg = []
+    if n <= 5:
+        label_indices = list(range(n))
+    else:
+        step = (n - 1) / 4.0
+        label_indices = sorted(list({0, int(round(step)), int(round(step * 2)), int(round(step * 3)), n - 1}))
+
+    for idx in label_indices:
+        rx, _, rr = points[idx]
+        x_labels_svg.append(
+            f'<text x="{rx:.1f}" y="{height - pad_bottom + 16}" text-anchor="middle" font-size="9" fill="#64748b">{rr.month:02d}-{rr.day:02d}</text>'
+        )
+
+    svg_content = f"""
+    <div style="margin:16px 0 12px;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:13px;font-weight:600;color:#1e293b;">📈 最近 {n} 天电费余额走势 (度)</span>
+        <span style="font-size:11px;color:#64748b;">最新: <strong style="color:{'#dc2626' if sorted_recs[-1].balance < 20 else '#16a34a'};">{sorted_recs[-1].balance:.2f} 度</strong></span>
+      </div>
+      <svg viewBox="0 0 {width} {height}" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="balanceGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.30" />
+            <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+
+        <!-- 背景横参考线 -->
+        <line x1="{pad_left}" y1="{y_top:.1f}" x2="{width - pad_right}" y2="{y_top:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
+        <text x="{pad_left - 6}" y="{y_top + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{max_bal:.1f}</text>
+
+        <line x1="{pad_left}" y1="{y_mid:.1f}" x2="{width - pad_right}" y2="{y_mid:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
+        <text x="{pad_left - 6}" y="{y_mid + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{mid_bal:.1f}</text>
+
+        <line x1="{pad_left}" y1="{y_bot:.1f}" x2="{width - pad_right}" y2="{y_bot:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
+        <text x="{pad_left - 6}" y="{y_bot + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{min_bal:.1f}</text>
+
+        {zero_line_svg}
+
+        <!-- 面积与曲线 -->
+        <polygon points="{area_pts_str}" fill="url(#balanceGrad)" />
+        <polyline points="{pts_str}" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+
+        <!-- 节点圆点 -->
+        {''.join(dots_svg)}
+
+        <!-- X 轴日期刻度 -->
+        {''.join(x_labels_svg)}
+      </svg>
+    </div>
+    """
+    return svg_content
+
+
+def generate_recent_10_days_table_html(records: List[ElecRecord]) -> str:
+    """
+    生成曲线图下方的最近 10 天每日电费明细表
+    明确标注是正确值(官方真实值)还是推测值(推断值)
+    对于电费增加(充值缴费)，明确显示充值增加的具体度数
+    """
+    if not records:
+        return ""
+
+    # 取最近 10 条，按日期倒序排列 (最新的排最前，便于查阅)
+    sorted_recs = sorted(records, key=lambda r: (r.year, r.month, r.day), reverse=True)
+    if len(sorted_recs) > 10:
+        sorted_recs = sorted_recs[:10]
+
+    rows_html = []
+    for i, r in enumerate(sorted_recs):
+        is_today = (i == 0)
+        date_str = f"{r.month:02d}-{r.day:02d}" + (' <span style="font-size:11px;color:#2563eb;font-weight:600;">(今日)</span>' if is_today else '')
+
+        # 充值增加处理
+        recharge_badge = ""
+        if r.paid:
+            added = -r.change if r.change < 0 else 0.0
+            recharge_badge = f'<span style="display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;background:#e0f2fe;color:#0369a1;font-weight:600;margin-left:4px;">充值 +{added:.2f}度</span>'
+
+        if r.real_day is not None:
+            usage_str = f"{r.real_day:.2f} 度"
+            type_badge = '<span style="display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#ecfdf5;color:#047857;font-weight:600;">正确值</span>'
+        elif r.infer_day is not None:
+            usage_str = f"{r.infer_day:.2f} 度"
+            type_badge = '<span style="display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#fffbeb;color:#b45309;font-weight:600;">推测值</span>'
+        elif r.paid:
+            added = -r.change if r.change < 0 else 0.0
+            usage_str = f"充值增加 +{added:.2f} 度"
+            type_badge = '<span style="display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#e0f2fe;color:#0369a1;font-weight:600;">充值增加</span>'
+            recharge_badge = ""  # 已经直接展示在用量栏，不再重复展示 badge
+        else:
+            usage_str = "--"
+            type_badge = '<span style="display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#f3f4f6;color:#6b7280;font-weight:500;">待核对</span>'
+
+        bal_color = "#dc2626" if r.balance < 20.0 else "#16a34a"
+        bg_color = "#f9fafb" if i % 2 == 0 else "#ffffff"
+
+        rows_html.append(f"""
+        <tr style="background:{bg_color};border-bottom:1px solid #f1f5f9;">
+          <td style="padding:8px 10px;color:#334155;font-weight:500;">{date_str}</td>
+          <td style="padding:8px 10px;color:#0f172a;font-weight:600;">{usage_str}</td>
+          <td style="padding:8px 10px;color:{bal_color};font-weight:600;">{r.balance:.2f} 度</td>
+          <td style="padding:8px 10px;text-align:right;">{type_badge}{recharge_badge}</td>
+        </tr>
+        """)
+
+    table_html = f"""
+    <div style="margin:14px 0 12px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+      <div style="padding:10px 12px;background:#f1f5f9;border-bottom:1px solid #e2e8f0;font-size:13px;font-weight:600;color:#1e293b;">
+        📋 最近 10 天用电与余额明细
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;text-align:left;">
+        <thead>
+          <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0;color:#64748b;">
+            <th style="padding:8px 10px;font-weight:500;">日期</th>
+            <th style="padding:8px 10px;font-weight:500;">日耗电量</th>
+            <th style="padding:8px 10px;font-weight:500;">剩余余额</th>
+            <th style="padding:8px 10px;text-align:right;font-weight:500;">数据性质</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(rows_html)}
+        </tbody>
+      </table>
+    </div>
+    """
+    return table_html
+
+
+def generate_bill_html(
+    rec: ElecRecord,
+    remind: Optional[str] = None,
+    session: Optional[Session] = None,
+    recent_records: Optional[List[ElecRecord]] = None
+) -> Tuple[str, str]:
+    """
+    阶段 3: 生成响应式 HTML 账单与标题
+    包含：
+    1. 核心电费指标概览
+    2. 最近 30 天余额趋势矢量曲线图 (SVG)
+    3. 最近 10 天每日电费明细表 (明确标注正确值/推测值，精准显示充值增加度数)
+    4. 官方服务提醒 remind
     """
     alert = rec.balance < BALANCE_ALERT_THRESHOLD
     title = f"⚠️ 电费余额不足告警: {rec.balance:.2f}度" if alert else f"📊 电费每日账单 ({rec.month}月{rec.day}日)"
@@ -581,17 +888,56 @@ def generate_bill_html(rec: ElecRecord, remind: Optional[str] = None) -> Tuple[s
         if alert else ""
     )
 
-    day_usage_display = f"{rec.infer_day:.2f}" if rec.infer_day is not None else ("充值中" if rec.paid else "初次建立")
-    month_usage_display = f"{rec.infer_month_total:.2f}" if rec.infer_month_total is not None else "--"
-    month_avg_display = f"{rec.infer_month_average_day:.2f}" if rec.infer_month_average_day is not None else "--"
-    total_usage_display = f"{rec.infer_total:.2f}" if rec.infer_total is not None else "--"
+    # 准确处理电费增加 (充值) 场景
+    if rec.paid:
+        added_kwh = -rec.change if rec.change < 0 else 0.0
+        if rec.infer_day is not None:
+            day_usage_display = f"{rec.infer_day:.2f} 度 (充值增加 +{added_kwh:.2f} 度)"
+        else:
+            day_usage_display = f"充值增加 +{added_kwh:.2f} 度"
+    elif rec.infer_day is not None:
+        day_usage_display = f"{rec.infer_day:.2f} 度"
+    elif rec.real_day is not None:
+        day_usage_display = f"{rec.real_day:.2f} 度"
+    else:
+        day_usage_display = "初次建立"
+
+    month_usage_display = f"{rec.infer_month_total:.2f} 度" if rec.infer_month_total is not None else "--"
+    month_avg_display = f"{rec.infer_month_average_day:.2f} 度" if rec.infer_month_average_day is not None else "--"
+    total_usage_display = f"{rec.infer_total:.2f} 度" if rec.infer_total is not None else "--"
 
     remind_text = remind or DEFAULT_REMIND_FALLBACK
+
+    # 获取近 30 天记录供图表渲染
+    query_records = recent_records
+    if query_records is None and session is not None:
+        try:
+            fetched = session.execute(
+                select(ElecRecord)
+                .order_by(ElecRecord.year.desc(), ElecRecord.month.desc(), ElecRecord.day.desc())
+                .limit(30)
+            ).scalars().all()
+            query_records = list(reversed(fetched))
+        except Exception as e:
+            logger.warning(f"获取近30天记录失败: {e}")
+            query_records = [rec]
+    elif query_records is None:
+        query_records = [rec]
+
+    # 确保当前记录包含在集合中
+    if query_records and not any((r.year, r.month, r.day) == (rec.year, rec.month, rec.day) for r in query_records):
+        query_records = sorted(query_records + [rec], key=lambda r: (r.year, r.month, r.day))
+
+    # 生成折线图与 10 天明细表
+    chart_svg = generate_balance_svg_chart(query_records)
+    recent_10_table_html = generate_recent_10_days_table_html(query_records)
+
+    price_display = f"{rec.price:.2f}" if rec.price is not None else f"{DEFAULT_ELECTRIC_PRICE:.2f}"
 
     html = f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:520px;margin:0 auto;padding:16px;background:#ffffff;border:1px solid #e1e4e8;border-radius:10px;">
       <h3 style="margin:0 0 6px;color:#1f2937;font-size:18px;">📊 宿舍电费监控账单</h3>
-      <p style="margin:0 0 14px;color:#6b7280;font-size:12px;">记录时间: {rec.year}-{rec.month:02d}-{rec.day:02d} | 结算单价: {rec.price:.2f} 元/度</p>
+      <p style="margin:0 0 14px;color:#6b7280;font-size:12px;">记录时间: {rec.year}-{rec.month:02d}-{rec.day:02d} | 结算单价: {price_display} 元/度</p>
       
       {alert_banner}
 
@@ -601,22 +947,28 @@ def generate_bill_html(rec: ElecRecord, remind: Optional[str] = None) -> Tuple[s
           <td style="padding:10px 12px;border:1px solid #e5e7eb;color:{balance_color};font-weight:bold;font-size:16px;">{rec.balance:.2f} 度</td>
         </tr>
         <tr>
-          <td style="padding:10px 12px;border:1px solid #e5e7eb;color:#4b5563;">今日推算日耗电</td>
-          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{day_usage_display} 度</td>
+          <td style="padding:10px 12px;border:1px solid #e5e7eb;color:#4b5563;">今日日用量/变动</td>
+          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{day_usage_display}</td>
         </tr>
         <tr style="background:#f9fafb;">
           <td style="padding:10px 12px;border:1px solid #e5e7eb;color:#4b5563;">本月累计耗电</td>
-          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{month_usage_display} 度</td>
+          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{month_usage_display}</td>
         </tr>
         <tr>
           <td style="padding:10px 12px;border:1px solid #e5e7eb;color:#4b5563;">本月日均耗电</td>
-          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{month_avg_display} 度</td>
+          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{month_avg_display}</td>
         </tr>
         <tr style="background:#f9fafb;">
           <td style="padding:10px 12px;border:1px solid #e5e7eb;color:#4b5563;">系统累计总耗电</td>
-          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{total_usage_display} 度</td>
+          <td style="padding:10px 12px;border:1px solid #e5e7eb;font-weight:500;">{total_usage_display}</td>
         </tr>
       </table>
+
+      <!-- 📈 最近 30 天余额曲线图 -->
+      {chart_svg}
+
+      <!-- 📋 最近 10 天每日电费明细表 (含正确值/推测值标注与充值显示) -->
+      {recent_10_table_html}
 
       <!-- 官方服务与结算中心提醒 -->
       <div style="margin-top:14px;padding:10px 12px;background:#eef2ff;border:1px solid #e0e7ff;border-radius:6px;font-size:12px;color:#3730a3;line-height:1.5;">
@@ -624,8 +976,9 @@ def generate_bill_html(rec: ElecRecord, remind: Optional[str] = None) -> Tuple[s
       </div>
 
       <div style="margin-top:10px;padding:8px 12px;background:#f3f4f6;border-radius:6px;font-size:12px;color:#6b7280;line-height:1.5;">
-        💡 提示：今日日耗电由前后余额差推算；历史真实日用量与服务器累计 Bug 纠偏将在次日任务自动回填对齐。
-        💡 注意: 本通知并非官方, 数据依据校福宝的数据, 该数据可能存在延迟, 已经缴费请忽略.
+        💡 提示：正确值为校服宝归档结算的官方实际耗电；推测值由前后余额差推算。
+        💡 注意: 本通知并非官方, 数据依据校服宝系统, 缴费后若余额已更新请忽略预警。
+        💡 注意: 系统无法正常计算充值当日的数据, 可能会导致数据错误
       </div>
     </div>
     """
@@ -729,15 +1082,21 @@ def run_pipeline(
     logger.info("=" * 60)
 
     try:
-        # 1. 自动同步历史数据 (补齐因几天未运行而断档的记录，并修正待确认记录)
-        backfilled_count, fixed_count = backfill_and_fix_history(db_session, api_client, now_dt)
-
-        # 2. 采集今日余额并记录 (此时基准已与昨天对齐)
-        today_rec = record_today(db_session, api_client, now_dt)
+        # 1. 检查是否存在上次运行基准
+        last = get_last_baseline(db_session)
+        if last is None:
+            # 首次冷启动无基线时：先执行 record_today 采集今日真实余额建立基准，避免历史回填虚构负余额污染今日判断
+            logger.info("系统首次启动无基线，优先建立今日真实余额基准记录")
+            today_rec = record_today(db_session, api_client, now_dt)
+            backfilled_count, fixed_count = backfill_and_fix_history(db_session, api_client, now_dt)
+        else:
+            # 常规每日运行（包括停机断档）：先将断档历史对齐修正至昨日基准，确保今日推算平滑无突变
+            backfilled_count, fixed_count = backfill_and_fix_history(db_session, api_client, now_dt)
+            today_rec = record_today(db_session, api_client, now_dt)
 
         # 3. 生成常规账单 (包含校服宝官方服务提醒)
         remind_msg = getattr(api_client, "last_remind", None)
-        title, html = generate_bill_html(today_rec, remind=remind_msg)
+        title, html = generate_bill_html(today_rec, remind=remind_msg, session=db_session)
 
         # 4. 执行常规账单推送 (受 enable_push 与 dry_run 双重保护)
         if dry_run:

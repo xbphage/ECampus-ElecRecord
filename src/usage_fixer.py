@@ -54,19 +54,25 @@ def parse_raw_usage_rows(rows: List[dict], threshold: float = DAILY_USAGE_BUG_TH
 
 def resolve_usage_history(
     items: List[DailyUsageItem],
-    threshold: float = DAILY_USAGE_BUG_THRESHOLD
+    threshold: float = DAILY_USAGE_BUG_THRESHOLD,
+    known_resolved: Optional[Dict[str, Optional[float]]] = None,
+    initial_cum_date: Optional[str] = None,
+    initial_cum_val: Optional[float] = None,
 ) -> Dict[str, Optional[float]]:
     """
     核心修复算法:
     遍历按日期升序排列的日耗电列表，利用滑动累加窗口消除服务器累计 Bug，还原真实日用量。
+    支持传入已确认历史数据字典 known_resolved 与外部初始累计基准，彻底杜绝因 API 窗口移动
+    导致更早的累计基线被移出视窗而使可解算的 Bug 点退化为 None 的问题。
 
     返回字典: { "YYYY-MM-DD": resolved_kwh 或 None }
     """
     resolved_map: Dict[str, Optional[float]] = {}
+    known = known_resolved or {}
     
     # 记录前一个有效累计点的 (日期, 累计值)
-    last_cum_date: Optional[str] = None
-    last_cum_val: Optional[float] = None
+    last_cum_date: Optional[str] = initial_cum_date
+    last_cum_val: Optional[float] = initial_cum_val
     
     # 记录自上一个累计点以来的中间已知日耗电之和，以及是否存在缺失(None)
     intermediate_sum: float = 0.0
@@ -75,6 +81,22 @@ def resolve_usage_history(
     for item in items:
         d = item.date_str
         raw = item.raw_value
+
+        # 优先检查历史库中是否已核准并固化该日真实值 (防止窗口滚动导致已解算的点被重新置为 None)
+        if d in known and known[d] is not None:
+            confirmed_val = known[d]
+            item.resolved_usage = confirmed_val
+            resolved_map[d] = confirmed_val
+            if item.is_cumulative:
+                # 既然是已确认的累计Bug点，直接将其原始累计值建立为新的累计基准！
+                logger.info(f"日期 {d} (原始值 {raw:.2f}) 继承历史库已确认真实用量 {confirmed_val:.2f} 度，设立为累计基准")
+                last_cum_date = d
+                last_cum_val = raw
+                intermediate_sum = 0.0
+                intermediate_has_none = False
+            else:
+                intermediate_sum += confirmed_val
+            continue
 
         if not item.is_cumulative:
             # 正常日耗电
@@ -141,10 +163,23 @@ def resolve_usage_history(
     return resolved_map
 
 
-def fix_raw_usage_rows(rows: List[dict], threshold: float = DAILY_USAGE_BUG_THRESHOLD) -> Dict[str, Optional[float]]:
+def fix_raw_usage_rows(
+    rows: List[dict],
+    threshold: float = DAILY_USAGE_BUG_THRESHOLD,
+    known_resolved: Optional[Dict[str, Optional[float]]] = None,
+    initial_cum_date: Optional[str] = None,
+    initial_cum_val: Optional[float] = None,
+) -> Dict[str, Optional[float]]:
     """
     快捷入口函数: 输入 queryUsageRecord 的 rows，直接返回 { "YYYY-MM-DD": float | None }
     """
     items = parse_raw_usage_rows(rows, threshold=threshold)
-    return resolve_usage_history(items, threshold=threshold)
+    return resolve_usage_history(
+        items,
+        threshold=threshold,
+        known_resolved=known_resolved,
+        initial_cum_date=initial_cum_date,
+        initial_cum_val=initial_cum_val,
+    )
+
 

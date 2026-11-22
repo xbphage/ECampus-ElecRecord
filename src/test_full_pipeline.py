@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from Model import DBase, ElecRecord, ElecLast, init_db
+from Model import DBase, ElecRecord, ElecLast, ElecRawUsage, init_db
 from api_client import (
     ApiClient,
     TokenExpiredError,
@@ -24,6 +24,9 @@ from main import (
     record_today,
     get_last_baseline,
     get_pending_records,
+    generate_bill_html,
+    generate_balance_svg_chart,
+    generate_recent_10_days_table_html,
 )
 
 
@@ -484,6 +487,179 @@ def test_pushplus_server_verification_error_handling():
         assert res["code"] == 600
         assert "服务端验证错误" in res["msg"]
         assert res["simulated"] is False
+
+
+def test_bill_html_svg_curve_and_recent_10_days_table(mock_db):
+    """
+    场景 14: 验证账单中包含最近 30 天余额 SVG 走势图以及最近 10 天明细表 (含正确值/推测值标注)
+    """
+    # 插入连续 12 天记录
+    records = []
+    for day in range(1, 13):
+        dt = datetime(2026, 11, day, 8, 0, 0)
+        # 前 10 天有真实值，后 2 天只有推测值
+        real = 6.5 if day <= 10 else None
+        infer = 6.5
+        rec = ElecRecord(
+            year=2026, month=11, day=day, hour=8,
+            balance=100.0 - day * 6.5, paid=False, change=6.5,
+            infer_day=infer, real_day=real,
+            infer_month_total=day * 6.5, infer_total=day * 6.5,
+            real_month_total=day * 6.5 if real else None,
+            real_total=day * 6.5 if real else None,
+            record_timestamp=int(dt.timestamp()), update_timestamp=int(dt.timestamp())
+        )
+        mock_db.add(rec)
+        records.append(rec)
+    mock_db.commit()
+
+    today_rec = records[-1]  # 11-12
+    title, html = generate_bill_html(today_rec, session=mock_db)
+
+    # 1. 验证 SVG 曲线图生成
+    assert "<svg" in html
+    assert "最近 12 天电费余额走势" in html or "走势" in html
+    assert "polyline" in html
+    assert "polygon" in html
+
+    # 2. 验证最近 10 天明细表
+    assert "最近 10 天用电与余额明细" in html
+    assert "正确值" in html
+    assert "推测值" in html
+    # 11-12 为推测值，11-10 为正确值
+    assert "11-12" in html
+    assert "11-10" in html
+
+
+def test_recharge_electricity_increase_displayed_in_bill():
+    """
+    场景 15: 验证电费充值 (增加) 场景下，报表不再单纯显示'充值中'，而是明确显示充值增加的具体度数
+    """
+    dt = datetime(2026, 11, 18, 8, 0, 0)
+    # 模拟从 -50 充值到 +100，增加了 150 度电，change = -150.0
+    rec = ElecRecord(
+        year=2026, month=11, day=18, hour=8,
+        balance=100.0, paid=True, change=-150.0,
+        infer_day=None, real_day=None,
+        infer_month_total=50.0, infer_total=100.0,
+        record_timestamp=int(dt.timestamp()), update_timestamp=int(dt.timestamp())
+    )
+
+    title, html = generate_bill_html(rec, recent_records=[rec])
+
+    # 验证不包含“充值中 度”或孤立的“充值中”
+    assert "充值中" not in html
+    # 验证显示了充值增加的具体数值
+    assert "充值增加 +150.00 度" in html
+    assert "+150" in html
+
+
+def test_window_shift_pipeline_preserves_resolved_records(mock_db):
+    """
+    场景 16: 端到端验证校服宝接口 20 天窗口滑动时，早期的基准点滚出视窗不会导致已解算点被重新置为 None
+    第一轮运行 (10-31):
+      API 返回: 10-28 (221.30, 首点), 10-29 (7.10), 10-30 (238.45 -> 解算为 10.05)
+      落库: 10-30.real_day == 10.05，且 ElecRawUsage 存储了 10-28/29/30
+    第二轮运行 (11-02):
+      校服宝 20 天视窗滑动，10-28 滚出视窗，仅返回:
+      10-29 (7.10), 10-30 (238.45), 10-31 (5.00), 11-01 (250.45)
+      验证:
+      1. ElecRawUsage 永久保留了 10-28
+      2. 10-30 决不降级为 None，依然保持 10.05
+      3. 11-01 顺利利用基准解算出 7.00 度
+    """
+    # 1. 模拟第一天运行
+    round1_rows = [
+        {"dateTime": "2026-10-28", "dayUsage": "221.30"},
+        {"dateTime": "2026-10-29", "dayUsage": "7.10"},
+        {"dateTime": "2026-10-30", "dayUsage": "238.45"},
+    ]
+    client1 = MockApiClient(surplus_value=200.0, usage_rows=round1_rows)
+    dt1 = datetime(2026, 10, 31, 8, 0, 0)
+    rec1 = run_pipeline(enable_push=False, target_dt=dt1, client=client1, session=mock_db)
+    assert rec1 is not None
+
+    # 验证第一轮数据库状态
+    rec_10_30 = mock_db.execute(
+        select(ElecRecord).where(
+            ElecRecord.year == 2026, ElecRecord.month == 10, ElecRecord.day == 30
+        )
+    ).scalar_one_or_none()
+    assert rec_10_30 is not None
+    assert rec_10_30.real_day == 10.05
+
+    raw_count = mock_db.execute(select(ElecRawUsage)).scalars().all()
+    assert len(raw_count) == 3
+
+    # 2. 模拟第二天运行 (校服宝视窗滑动，10-28 滚出视窗)
+    round2_rows = [
+        {"dateTime": "2026-10-29", "dayUsage": "7.10"},
+        {"dateTime": "2026-10-30", "dayUsage": "238.45"},
+        {"dateTime": "2026-10-31", "dayUsage": "5.00"},
+        {"dateTime": "2026-11-01", "dayUsage": "250.45"},
+    ]
+    client2 = MockApiClient(surplus_value=180.0, usage_rows=round2_rows)
+    dt2 = datetime(2026, 11, 2, 8, 0, 0)
+    rec2 = run_pipeline(enable_push=False, target_dt=dt2, client=client2, session=mock_db)
+    assert rec2 is not None
+
+    # 验证第二轮数据库状态:
+    # 1. 10-30 绝对不能退化为 None！
+    rec_10_30_after = mock_db.execute(
+        select(ElecRecord).where(
+            ElecRecord.year == 2026, ElecRecord.month == 10, ElecRecord.day == 30
+        )
+    ).scalar_one_or_none()
+    assert rec_10_30_after is not None
+    assert rec_10_30_after.real_day == 10.05
+
+    # 2. 11-01 成功解算 (250.45 - 238.45 - 5.00 = 7.00)
+    rec_11_01 = mock_db.execute(
+        select(ElecRecord).where(
+            ElecRecord.year == 2026, ElecRecord.month == 11, ElecRecord.day == 1
+        )
+    ).scalar_one_or_none()
+    assert rec_11_01 is not None
+    assert rec_11_01.real_day == 7.00
+
+    # 3. ElecRawUsage 包含完整的 5 条记录 (10-28 依然存在)
+    all_raws = mock_db.execute(select(ElecRawUsage)).scalars().all()
+    assert len(all_raws) == 5
+
+
+def test_cold_start_with_history_does_not_create_negative_balance_or_fake_recharge(mock_db):
+    """
+    场景 17: 验证系统首次启动 (冷启动且无基线) 时，若历史接口返回了过去多天的日耗电，
+    系统应优先建立今日真实基准，避免盲目从 0.00 向下扣减导致历史余额负几百度，
+    且绝不能将今日判定为虚假充值 (如 +几百度)。
+    """
+    # 模拟过去 3 天的日耗电
+    history_rows = [
+        {"dateTime": "2026-11-01", "dayUsage": "7.00"},
+        {"dateTime": "2026-11-02", "dayUsage": "8.00"},
+        {"dateTime": "2026-11-03", "dayUsage": "6.00"},
+    ]
+    # 今日余额为 100.0 度
+    client = MockApiClient(surplus_value=100.0, usage_rows=history_rows)
+    today_dt = datetime(2026, 11, 4, 8, 0, 0)
+
+    rec = run_pipeline(enable_push=False, target_dt=today_dt, client=client, session=mock_db)
+
+    # 1. 验证今日记录建立为初始基线，绝不能误判为充值 (paid=False, change=0.0)
+    assert rec.balance == 100.0
+    assert rec.paid is False
+    assert rec.change == 0.0
+
+    # 2. 验证历史记录的余额估算是正数 (从 100.0 逆推，而非从 0.00 向下负扣减)
+    recs = mock_db.execute(select(ElecRecord).order_by(ElecRecord.day.asc())).scalars().all()
+    # 包含 11-01, 11-02, 11-03, 11-04 共 4 条
+    assert len(recs) == 4
+    for r in recs:
+        # 所有记录的余额均必须为正数，彻底告别 -141.55 等异常负值
+        assert r.balance > 0, f"日期 {r.year}-{r.month}-{r.day} 余额为异常负数: {r.balance}"
+
+
+
 
 
 

@@ -130,11 +130,12 @@ class ApiClient:
         返回原始 rows 数组: [{"dateTime": "YYYY-MM-DD", "dayUsage": "6.85"}, ...]
         """
         body = self.payload.copy()
-        body.update({
-            'pageSize': str(page_size),
-            'pageNo': str(page_no),
-            'type': "1"
-        })
+        # 经多轮实测验证：queryUsageRecord 接口最少仅需四大空间层级编码即可正常返回全部历史记录
+        # pageSize、pageNo、type 经测试均为冗余可选参数，服务端默认固定返回全部最近 20 条记录，用注释形式去掉
+        # body['pageSize'] = str(page_size)  # 实测非必需，不传默认固定返回全部20条
+        # body['pageNo'] = str(page_no)      # 实测非必需，默认为第1页
+        # body['type'] = "1"                 # 实测非必需，不传也正常下发各日耗电
+
 
         last_exception = None
         for attempt in range(1, retries + 1):
