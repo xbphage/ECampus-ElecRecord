@@ -117,3 +117,45 @@ def test_consecutive_resets_and_abnormal():
     assert res["2026-05-04"] is None
     assert res["2026-05-05"] == 8.0
 
+
+def test_window_shift_preserves_bug_point_with_known_resolved():
+    """
+    回归测试: 验证窗口滑动时，早期的累计基线滚出视窗不会导致后续已解算或可解算的 Bug 点退化为 None
+    场景:
+    完整窗口包含:
+      2026-10-28: 221.30 (首个基准点 -> None)
+      2026-10-29: 7.10 (正常)
+      2026-10-30: 238.45 (238.45 - 221.30 - 7.10 = 10.05)
+    
+    之后校服宝 20 天窗口移动，10-28 滚出视窗，新窗口只有:
+      2026-10-29: 7.10
+      2026-10-30: 238.45
+      2026-10-31: 5.00
+      2026-11-01: 250.45 (250.45 - 238.45 - 5.00 = 7.00)
+
+    1. 若无历史继承 (独立计算)，10-30 会变为视窗内首个累计点，退化为 None，进而 11-01 也退化
+    2. 引入 known_resolved 后，10-30 保持 10.05，并建立 238.45 为基准，11-01 正确解算为 7.00
+    """
+    # 模拟视窗已滑动，丢失了 10-28
+    shifted_rows = [
+        {"dateTime": "2026-10-29", "dayUsage": "7.10"},
+        {"dateTime": "2026-10-30", "dayUsage": "238.45"},
+        {"dateTime": "2026-10-31", "dayUsage": "5.00"},
+        {"dateTime": "2026-11-01", "dayUsage": "250.45"},
+    ]
+
+    # 1. 验证没有 known_resolved 时的缺陷复现: 10-30 孤立退化为 None
+    isolated_res = fix_raw_usage_rows(shifted_rows)
+    assert isolated_res["2026-10-30"] is None  # 无基线，退化
+
+    # 2. 验证传入历史库已知确认数据 known_resolved:
+    # 数据库中 10-30 已经被核准确认为 10.05
+    known = {"2026-10-30": 10.05}
+    fixed_res = fix_raw_usage_rows(shifted_rows, known_resolved=known)
+
+    # 10-30 绝不降级，仍是 10.05
+    assert fixed_res["2026-10-30"] == 10.05
+    # 10-30 作为累计基点，支撑后续 11-01 顺利解算: 250.45 - 238.45 - 5.00 = 7.00
+    assert fixed_res["2026-11-01"] == 7.00
+
+

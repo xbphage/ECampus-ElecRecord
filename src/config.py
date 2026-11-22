@@ -38,19 +38,19 @@ URL_SURPLUS = os.getenv("URL_SURPLUS", "https://application.xiaofubao.com/app/el
 # 历史日用量接口
 URL_USAGE = os.getenv("URL_USAGE", "https://application.xiaofubao.com/app/electric/queryUsageRecord")
 
-# 默认请求载荷 (通过环境变量读取，避免硬编码泄露隐私)
+# 默认请求载荷 (经多轮接口精简测试验证：四大空间层级均为后端强制必填，缺失任一均报错)
 DEFAULT_ROOM_PAYLOAD = {
     'areaId': os.getenv("ELEC_AREA_ID"),
     'buildingCode': os.getenv("ELEC_BUILDING_CODE"),
     'floorCode': os.getenv("ELEC_FLOOR_CODE"),
     'roomCode': os.getenv("ELEC_ROOM_CODE"),
-    'platform': os.getenv("ELEC_PLATFORM", "WECHAT_H5")
+    # 'platform': os.getenv("ELEC_PLATFORM", "WECHAT_H5")  # 实测非必需，校服宝服务端不校验此参数，已注释去掉
 }
 
 # 默认请求头与鉴权 Cookie (敏感凭据从环境变量读取)
 DEFAULT_HEADERS = {
     'User-Agent': os.getenv("ELEC_USER_AGENT", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-    'Accept-Encoding': "gzip, deflate, br, zstd",
+    # 'Accept-Encoding': "gzip, deflate, br, zstd",  # 实测非必需，requests 会自动协商编码，已注释去掉
     'Cookie': os.getenv("ELEC_COOKIE")
 }
 

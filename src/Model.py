@@ -132,6 +132,24 @@ class ElecLast(DBase):
         return f"<ElecLast {self.year}-{self.month:02d}-{self.day:02d} balance={self.balance} month_total={self.month_total} total={self.total}>"
 
 
+class ElecRawUsage(DBase):
+    """
+    校服宝接口历史原始日用量持久化表
+    作用：长期累积存储校服宝返回的所有原始日用量记录（含 >20 度的累计 Bug 原始值）
+    防止因窗口移动导致早期累计基准点滚出 20 天窗口而使后续可解算的 Bug 点退化为 None
+    """
+    __tablename__ = "ELEC_RAW_USAGE"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="递增id")
+    date_str: Mapped[str] = mapped_column(String(16), unique=True, index=True, comment="日期 YYYY-MM-DD")
+    raw_value: Mapped[float] = mapped_column(Float, comment="原始接口返回的 dayUsage 数值")
+    record_timestamp: Mapped[int] = mapped_column(Integer, default=get_current_timestamp, comment="入库时间戳")
+
+    def __repr__(self):
+        return f"<ElecRawUsage {self.date_str} raw={self.raw_value}>"
+
+
+
 def init_db(target_engine=None):
     """建表：只创建不存在的表，不会改已存在的表结构"""
     eng = target_engine or engine

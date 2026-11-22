@@ -16,12 +16,12 @@ payload = {
     'buildingCode': os.getenv("ELEC_BUILDING_CODE", "YOUR_BUILDING_CODE"),
     'floorCode': os.getenv("ELEC_FLOOR_CODE", "YOUR_FLOOR_CODE"),
     'roomCode': os.getenv("ELEC_ROOM_CODE", "YOUR_ROOM_CODE"),
-    'platform': os.getenv("ELEC_PLATFORM", "WECHAT_H5")
+    # 'platform': os.getenv("ELEC_PLATFORM", "WECHAT_H5")  # 实测非必需，校服宝服务端不校验此参数
 }
 
 headers = {
     'User-Agent': os.getenv("ELEC_USER_AGENT", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
-    'Accept-Encoding': "gzip, deflate, br, zstd",
+    # 'Accept-Encoding': "gzip, deflate, br, zstd",  # 实测非必需，requests 会自动协商编码
     'Cookie': os.getenv("ELEC_COOKIE", "shiroJID=YOUR_COOKIE_HERE")
 }
 
