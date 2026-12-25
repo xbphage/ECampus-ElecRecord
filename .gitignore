@@ -9,6 +9,7 @@ src/.env*
 *.bak
 *.sqlite
 *.sqlite3
+*.har
 
 # Python 运行缓存与测试
 __pycache__/
