@@ -11,10 +11,16 @@ ElecRecord 电费监控与自动核算系统 - 主运行模块
 
 import os
 import sys
+import io
+import base64
 import argparse
 import logging
 from datetime import datetime, date, timedelta
 from typing import Optional, List, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from sqlalchemy import select, and_, or_, func
 from sqlalchemy.orm import Session
@@ -650,7 +656,7 @@ def record_today(session: Session, client: ApiClient, today_dt: datetime) -> Ele
 
 def generate_balance_svg_chart(records: List[ElecRecord], width: int = 500, height: int = 180) -> str:
     """
-    生成最近 30 天余额走势的纯矢量响应式 SVG 曲线图
+    生成最近 30 天余额走势的 PNG 曲线图（Base64 内嵌 <img> 标签，兼容 PushPlus 过滤规则）
     内置负余额欠费警戒红线、充值跳变绿点标注与最新余额突出显示
     """
     if not records:
@@ -671,122 +677,108 @@ def generate_balance_svg_chart(records: List[ElecRecord], width: int = 500, heig
     if range_bal <= 0:
         min_bal -= 5.0
         max_bal += 5.0
-        range_bal = 10.0
     else:
         min_bal -= range_bal * 0.08
         max_bal += range_bal * 0.08
-        range_bal = max_bal - min_bal
-
-    pad_left = 46
-    pad_right = 26
-    pad_top = 28
-    pad_bottom = 30
-    plot_w = width - pad_left - pad_right
-    plot_h = height - pad_top - pad_bottom
-
-    def get_x(i: int) -> float:
-        if n == 1:
-            return pad_left + plot_w / 2.0
-        return pad_left + i * (plot_w / (n - 1))
-
-    def get_y(val: float) -> float:
-        ratio = (val - min_bal) / range_bal
-        return pad_top + (1.0 - ratio) * plot_h
-
-    # 1. 坐标计算
-    points = [(get_x(i), get_y(r.balance), r) for i, r in enumerate(sorted_recs)]
-
-    # 2. 折线与渐变面积
-    pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in points)
-    area_pts_str = f"{points[0][0]:.1f},{height - pad_bottom} " + pts_str + f" {points[-1][0]:.1f},{height - pad_bottom}"
-
-    # 3. 参考刻度线 (顶、中、底)
     mid_bal = (max_bal + min_bal) / 2.0
-    y_top = get_y(max_bal)
-    y_mid = get_y(mid_bal)
-    y_bot = get_y(min_bal)
+
+    plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "WenQuanYi Micro Hei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    dpi = 130
+    fig, ax = plt.subplots(figsize=(width / 90.0, height / 90.0), dpi=dpi)
+    fig.patch.set_facecolor("#f8fafc")
+    ax.set_facecolor("#f8fafc")
+
+    x = list(range(n))
+    ax.plot(x, balances, color="#2563eb", linewidth=2.2, solid_capstyle="round", solid_joinstyle="round", zorder=3)
+    ax.fill_between(x, balances, min_bal, color="#3b82f6", alpha=0.18, zorder=2)
 
     # 零刻度欠费红线 (若跨越正负余额)
-    zero_line_svg = ""
     if min_bal < 0 < max_bal:
-        y_zero = get_y(0.0)
-        zero_line_svg = f"""
-        <line x1="{pad_left}" y1="{y_zero:.1f}" x2="{width - pad_right}" y2="{y_zero:.1f}" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="4,3" />
-        <text x="{width - pad_right}" y="{y_zero - 4:.1f}" text-anchor="end" font-size="9" fill="#ef4444" font-weight="600">0度 (欠费红线)</text>
-        """
+        ax.axhline(0.0, color="#ef4444", linewidth=1.2, linestyle="--", zorder=2)
+        ax.text(
+            n - 1 if n > 1 else 0.5,
+            0.0,
+            "0度 (欠费红线)",
+            color="#ef4444",
+            fontsize=8,
+            fontweight="bold",
+            ha="right",
+            va="bottom",
+        )
 
-    # 4. 数据圆点与标注
-    dots_svg = []
-    for i, (x, y, r) in enumerate(points):
+    # 数据圆点与标注
+    for i, r in enumerate(sorted_recs):
         if r.paid:
             added = -r.change if r.change < 0 else 0.0
             tag_text = f"+{added:.0f}充值" if added > 0 else "充值"
-            dots_svg.append(
-                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#10b981" stroke="#ffffff" stroke-width="1.5"/>'
-                f'<text x="{x:.1f}" y="{max(12.0, y - 6):.1f}" text-anchor="middle" font-size="9" fill="#059669" font-weight="bold">{tag_text}</text>'
+            ax.scatter([i], [r.balance], s=36, color="#10b981", edgecolors="#ffffff", linewidths=1.5, zorder=4)
+            ax.annotate(
+                tag_text,
+                xy=(i, r.balance),
+                xytext=(0, 7),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+                color="#059669",
+                fontweight="bold",
             )
         elif i == n - 1:
-            # 最新点高亮
-            dots_svg.append(
-                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.8"/>'
-                f'<text x="{x:.1f}" y="{max(12.0, y - 7):.1f}" text-anchor="middle" font-size="10" fill="#1d4ed8" font-weight="bold">{r.balance:.1f}度</text>'
+            ax.scatter([i], [r.balance], s=44, color="#2563eb", edgecolors="#ffffff", linewidths=1.8, zorder=4)
+            ax.annotate(
+                f"{r.balance:.1f}度",
+                xy=(i, r.balance),
+                xytext=(0, 8),
+                textcoords="offset points",
+                ha="center" if n == 1 else "right",
+                fontsize=8.5,
+                color="#1d4ed8",
+                fontweight="bold",
             )
         else:
-            dots_svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" fill="#3b82f6"/>')
+            ax.scatter([i], [r.balance], s=12, color="#3b82f6", zorder=4)
 
-    # 5. X 轴日期刻度 (均匀取 4~5 个点)
-    x_labels_svg = []
+    # X 轴日期刻度 (均匀取 4~5 个点)
     if n <= 5:
         label_indices = list(range(n))
     else:
         step = (n - 1) / 4.0
         label_indices = sorted(list({0, int(round(step)), int(round(step * 2)), int(round(step * 3)), n - 1}))
 
-    for idx in label_indices:
-        rx, _, rr = points[idx]
-        x_labels_svg.append(
-            f'<text x="{rx:.1f}" y="{height - pad_bottom + 16}" text-anchor="middle" font-size="9" fill="#64748b">{rr.month:02d}-{rr.day:02d}</text>'
-        )
+    ax.set_xticks(label_indices)
+    ax.set_xticklabels(
+        [f"{sorted_recs[idx].month:02d}-{sorted_recs[idx].day:02d}" for idx in label_indices],
+        fontsize=8,
+        color="#64748b",
+    )
 
-    svg_content = f"""
+    # Y 轴参考刻度 (顶、中、底)
+    ax.set_ylim(min_bal, max_bal)
+    ax.set_yticks([min_bal, mid_bal, max_bal])
+    ax.set_yticklabels([f"{min_bal:.1f}", f"{mid_bal:.1f}", f"{max_bal:.1f}"], fontsize=8, color="#94a3b8")
+    ax.grid(axis="y", linestyle="--", linewidth=0.7, color="#e2e8f0", zorder=1)
+
+    for spine in ("top", "right", "left", "bottom"):
+        ax.spines[spine].set_visible(False)
+    ax.tick_params(axis="both", length=0)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0.08, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    img_tag = f'<img src="data:image/png;base64,{b64}" alt="最近 {n} 天电费余额走势" style="width:100%;height:auto;display:block;" />'
+
+    return f"""
     <div style="margin:16px 0 12px;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
         <span style="font-size:13px;font-weight:600;color:#1e293b;">📈 最近 {n} 天电费余额走势 (度)</span>
         <span style="font-size:11px;color:#64748b;">最新: <strong style="color:{'#dc2626' if sorted_recs[-1].balance < 20 else '#16a34a'};">{sorted_recs[-1].balance:.2f} 度</strong></span>
       </div>
-      <svg viewBox="0 0 {width} {height}" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg">
-        <defs>
-          <linearGradient id="balanceGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.30" />
-            <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.02" />
-          </linearGradient>
-        </defs>
-
-        <!-- 背景横参考线 -->
-        <line x1="{pad_left}" y1="{y_top:.1f}" x2="{width - pad_right}" y2="{y_top:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
-        <text x="{pad_left - 6}" y="{y_top + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{max_bal:.1f}</text>
-
-        <line x1="{pad_left}" y1="{y_mid:.1f}" x2="{width - pad_right}" y2="{y_mid:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
-        <text x="{pad_left - 6}" y="{y_mid + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{mid_bal:.1f}</text>
-
-        <line x1="{pad_left}" y1="{y_bot:.1f}" x2="{width - pad_right}" y2="{y_bot:.1f}" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3,3" />
-        <text x="{pad_left - 6}" y="{y_bot + 3:.1f}" font-size="9" fill="#94a3b8" text-anchor="end">{min_bal:.1f}</text>
-
-        {zero_line_svg}
-
-        <!-- 面积与曲线 -->
-        <polygon points="{area_pts_str}" fill="url(#balanceGrad)" />
-        <polyline points="{pts_str}" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-
-        <!-- 节点圆点 -->
-        {''.join(dots_svg)}
-
-        <!-- X 轴日期刻度 -->
-        {''.join(x_labels_svg)}
-      </svg>
+      {img_tag}
     </div>
     """
-    return svg_content
 
 
 def generate_recent_10_days_table_html(records: List[ElecRecord]) -> str:

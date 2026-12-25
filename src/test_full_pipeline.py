@@ -516,11 +516,9 @@ def test_bill_html_svg_curve_and_recent_10_days_table(mock_db):
     today_rec = records[-1]  # 11-12
     title, html = generate_bill_html(today_rec, session=mock_db)
 
-    # 1. 验证 SVG 曲线图生成
-    assert "<svg" in html
+    # 1. 验证 PNG Base64 曲线图生成
+    assert '<img src="data:image/png;base64,' in html
     assert "最近 12 天电费余额走势" in html or "走势" in html
-    assert "polyline" in html
-    assert "polygon" in html
 
     # 2. 验证最近 10 天明细表
     assert "最近 10 天用电与余额明细" in html
